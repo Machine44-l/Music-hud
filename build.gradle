@@ -1,0 +1,173 @@
+plugins {
+    id 'fabric-loom' version '1.17.20'
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    mavenCentral()
+    maven { name = "Fabric"; url = "https://maven.fabricmc.net/" }
+}
+
+// ---------------------------------------------------------------------------
+// Source sets
+//  - main     : the mod itself
+//  - dummy    : compile-only API stubs (Fabric HUD API / Mod Menu API) that are
+//               NOT packaged into the jar (see the jar excludes below)
+//  - remapper : tiny build tool that renames 2 classes for Minecraft 26.x
+// ---------------------------------------------------------------------------
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/main/java', 'dummy/src/main/java']
+        }
+    }
+    remapper {
+        java {
+            srcDirs = ['tools/remapper/src/main/java']
+        }
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings loom.officialMojangMappings()
+
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+    remapperImplementation "org.ow2.asm:asm:9.7.1"
+    remapperImplementation "org.ow2.asm:asm-commons:9.7.1"
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+// Reproducible archives: no file timestamps, stable file order
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+// ---------------------------------------------------------------------------
+// 1) Compile the Windows media bridge (bridge/bridge.cs -> ytm-bridge.exe)
+//    The .exe is NEVER committed to the repository; it is always built from
+//    bridge/bridge.cs using the C# compiler that ships with Windows
+//    (.NET Framework 4.x csc.exe).
+// ---------------------------------------------------------------------------
+def bridgeSource = file('bridge/bridge.cs')
+def bridgeOutDir = layout.buildDirectory.dir('generated/bridge')
+
+def findCsc = {
+    def windir = System.getenv('WINDIR') ?: 'C:\\Windows'
+    def candidates = [
+        "${windir}\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
+        "${windir}\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe"
+    ]
+    def found = candidates.find { new File(it).exists() }
+    if (found == null) {
+        throw new GradleException(
+            "csc.exe (.NET Framework 4.x C# compiler) was not found. " +
+            "ytm-bridge.exe can only be built on Windows. Looked in: ${candidates}")
+    }
+    return found
+}
+
+tasks.register('compileBridge', Exec) {
+    group = 'build'
+    description = 'Compiles bridge/bridge.cs into assets/ytmusic-hud/ytm-bridge.exe'
+    inputs.file(bridgeSource)
+    def outFile = bridgeOutDir.map { it.file('assets/ytmusic-hud/ytm-bridge.exe') }
+    outputs.file(outFile)
+    doFirst {
+        outFile.get().asFile.parentFile.mkdirs()
+        commandLine findCsc(),
+            '/nologo',
+            '/target:winexe',
+            '/platform:anycpu',
+            '/optimize+',
+            '/reference:Microsoft.CSharp.dll',
+            '/reference:System.Core.dll',
+            "/out:${outFile.get().asFile.absolutePath}",
+            bridgeSource.absolutePath
+    }
+}
+
+processResources {
+    dependsOn 'compileBridge'
+    from(bridgeOutDir)
+
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+jar {
+    from("LICENSE") {
+        rename { "${it}_${project.archives_base_name}" }
+    }
+    // API stubs from dummy/ are compile-only and must not be shipped
+    exclude 'net/fabricmc/**'
+    exclude 'com/terraformersmc/**'
+}
+
+// Minecraft 26.x runs with official (unobfuscated) names, so the
+// intermediary remap step of Loom is disabled.
+remapJar {
+    enabled = false
+}
+
+// ---------------------------------------------------------------------------
+// 2) Produce the final release jar for Minecraft 26.2
+//    build/devlibs/Music-HUD-<ver>-dev.jar  --(RemapperTool)-->  build/libs/Music-HUD-26.2.jar
+// ---------------------------------------------------------------------------
+def releaseJar = layout.buildDirectory.file("libs/${project.archives_base_name}-${project.target_label}.jar")
+
+tasks.register('remapJar262', JavaExec) {
+    group = 'build'
+    description = 'Creates the final Minecraft 26.2 release jar'
+    dependsOn tasks.named('jar')
+    def inJar = tasks.named('jar').flatMap { it.archiveFile }
+    inputs.file(inJar)
+    outputs.file(releaseJar)
+    classpath = sourceSets.remapper.runtimeClasspath
+    mainClass = 'RemapperTool'
+    doFirst {
+        releaseJar.get().asFile.parentFile.mkdirs()
+        args inJar.get().asFile.absolutePath, releaseJar.get().asFile.absolutePath
+    }
+}
+
+// 3) Write a SHA-256 checksum next to the release jar
+tasks.register('releaseChecksum') {
+    group = 'build'
+    dependsOn 'remapJar262'
+    def shaFile = layout.buildDirectory.file("libs/${project.archives_base_name}-${project.target_label}.jar.sha256")
+    inputs.file(releaseJar)
+    outputs.file(shaFile)
+    doLast {
+        def f = releaseJar.get().asFile
+        def digest = java.security.MessageDigest.getInstance('SHA-256').digest(f.bytes)
+        def hex = digest.collect { String.format('%02x', it) }.join()
+        shaFile.get().asFile.text = "${hex}  ${f.name}\n"
+        println "SHA-256 ${f.name}: ${hex}"
+    }
+}
+
+tasks.named('build') {
+    dependsOn 'releaseChecksum'
+}

@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "music-hud",
+  "version": "${version}",
+  "name": "Music HUD",
+  "description": "Displays your currently playing music (Spotify, YouTube Music, Browser, etc.) with album cover, progress bar, lyrics, and media controls on Minecraft HUD.",
+  "authors": [
+    "Machine44"
+  ],
+  "contact": {},
+  "license": "MIT",
+  "icon": "assets/ytmusic-hud/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "modmenu": [
+      "com.ytmhud.integration.ModMenuIntegration"
+    ],
+    "client": [
+      "com.ytmhud.YTMHudClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": "*",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
