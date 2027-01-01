@@ -8,7 +8,9 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class ModConfig {
@@ -17,7 +19,8 @@ public class ModConfig {
     }
 
     public enum HudTheme {
-        MODERN_DARK, GLASSMORPHISM, CYBERPUNK_NEON, MINECRAFT_RPG, VINYL_RECORD
+        MODERN_DARK, GLASSMORPHISM, CYBERPUNK_NEON, MINECRAFT_RPG, VINYL_RECORD,
+        SPOTIFY_DARK, RETRO_CASSETTE, ULTRA_MINIMAL
     }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -28,6 +31,11 @@ public class ModConfig {
     public HudTheme theme = HudTheme.MODERN_DARK;
     public boolean dynamicIsland = false;
     public boolean showLyrics = true;
+    public boolean twoLineLyrics = true;
+    public boolean marqueeText = true;
+    public float hudScale = 1.0f;
+    public boolean autoMuteGameMusic = true;
+    public boolean showVolumeBar = true;
     public int offsetX = 10;
     public int offsetY = 10;
     public int cardWidth = 220;
@@ -53,6 +61,7 @@ public class ModConfig {
     public long totalListeningSeconds = 0;
     public int songsPlayedCount = 0;
     public Map<String, Integer> topArtists = new HashMap<>();
+    public List<String> recentSongs = new ArrayList<>();
 
     public static ModConfig get() {
         return INSTANCE;
@@ -76,6 +85,9 @@ public class ModConfig {
         if (INSTANCE.position == null) INSTANCE.position = HudPosition.TOP_LEFT;
         if (INSTANCE.theme == null) INSTANCE.theme = HudTheme.MODERN_DARK;
         if (INSTANCE.topArtists == null) INSTANCE.topArtists = new HashMap<>();
+        if (INSTANCE.recentSongs == null) INSTANCE.recentSongs = new ArrayList<>();
+        if (INSTANCE.hudScale < 0.45f || INSTANCE.hudScale > 2.5f) INSTANCE.hudScale = 1.0f;
+        INSTANCE.autoHide = false;
         INSTANCE.save();
     }
 
@@ -103,6 +115,7 @@ public class ModConfig {
         if (this.position == null) this.position = HudPosition.TOP_LEFT;
         if (this.theme == null) this.theme = HudTheme.MODERN_DARK;
         if (this.topArtists == null) this.topArtists = new HashMap<>();
+        if (this.recentSongs == null) this.recentSongs = new ArrayList<>();
 
         File configFile = getConfigFile();
         configFile.getParentFile().mkdirs();
@@ -112,12 +125,39 @@ public class ModConfig {
     }
 
     public void recordSongPlay(String artist) {
+        recordSongPlay(null, artist);
+    }
+
+    public void recordSongPlay(String title, String artist) {
         songsPlayedCount++;
         if (artist != null && !artist.trim().isEmpty()) {
             String clean = artist.trim();
             topArtists.put(clean, topArtists.getOrDefault(clean, 0) + 1);
         }
+        if (title != null && !title.trim().isEmpty()) {
+            String entry = (artist != null && !artist.trim().isEmpty())
+                    ? (title.trim() + " \u2014 " + artist.trim())
+                    : title.trim();
+            if (recentSongs == null) recentSongs = new ArrayList<>();
+            recentSongs.remove(entry);
+            recentSongs.add(0, entry);
+            while (recentSongs.size() > 10) {
+                recentSongs.remove(recentSongs.size() - 1);
+            }
+        }
         saveLater(); // Non-blocking: just marks dirty, background thread saves later
+    }
+
+    public List<Map.Entry<String, Integer>> getTopArtistsSorted(int limit) {
+        List<Map.Entry<String, Integer>> list = new ArrayList<>();
+        if (topArtists != null) {
+            list.addAll(topArtists.entrySet());
+            list.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        }
+        if (list.size() > limit) {
+            return new ArrayList<>(list.subList(0, limit));
+        }
+        return list;
     }
 
     public void addListeningTime(long seconds) {

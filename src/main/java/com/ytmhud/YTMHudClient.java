@@ -33,7 +33,10 @@ public class YTMHudClient implements ClientModInitializer {
     private CoverArtManager coverArtManager;
     public static YTMHudRenderer hudRenderer;
     private int pollTickCounter = 0;
-    private static Process bridgeProcess = null;
+    private int bridgeWatchdogCounter = 0;
+    private int muteCheckCounter = 0;
+    private boolean wasGameMusicMuted = false;
+    private static volatile Process bridgeProcess = null;
 
     @Override
     public void onInitializeClient() {
@@ -58,6 +61,26 @@ public class YTMHudClient implements ClientModInitializer {
         Thread bridgeThread = new Thread(this::startWindowsBridgeIfNeeded, "YTMHud-Bridge-Launcher");
         bridgeThread.setDaemon(true);
         bridgeThread.start();
+
+        Thread beatThread = new Thread(() -> {
+            while (true) {
+                try {
+                    ModConfig.get().flushIfDirty();
+                    if (hudRenderer != null && hudRenderer.needsBeatPolling()) {
+                        ytmClient.fetchBeatSnapshot(hudRenderer::updateBeat);
+                        Thread.sleep(45);
+                    } else {
+                        Thread.sleep(250);
+                    }
+                } catch (InterruptedException e) {
+                    break;
+                } catch (Throwable ignored) {
+                    try { Thread.sleep(250); } catch (InterruptedException e) { break; }
+                }
+            }
+        }, "YTMHud-Beat-Poller");
+        beatThread.setDaemon(true);
+        beatThread.start();
 
         // OptionsScreen icine ozel Ayarlar Butonu ekleme
         ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
@@ -96,14 +119,36 @@ public class YTMHudClient implements ClientModInitializer {
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (client.level == null) {
-                return;
-            }
-
             pollTickCounter++;
-            if (pollTickCounter >= 4) { // Every 200ms
+            if (pollTickCounter >= 10) { // Every 500ms (timeline smoothly interpolated client-side)
                 pollTickCounter = 0;
                 ytmClient.fetchCurrentTrack(hudRenderer::updateTrack);
+            }
+
+            bridgeWatchdogCounter++;
+            if (bridgeWatchdogCounter >= 100) { // Every 5s: auto-respawn bridge if closed externally
+                bridgeWatchdogCounter = 0;
+                if (!ytmClient.isConnected() && (bridgeProcess == null || !bridgeProcess.isAlive())) {
+                    Thread respawn = new Thread(this::spawnBridgeProcessIfPresent, "YTMHud-Bridge-Respawn");
+                    respawn.setDaemon(true);
+                    respawn.start();
+                }
+            }
+
+            if (ModConfig.get().autoMuteGameMusic && hudRenderer != null && hudRenderer.isExternalMusicActivelyPlaying()) {
+                if (!wasGameMusicMuted || (++muteCheckCounter >= 20)) {
+                    muteCheckCounter = 0;
+                    try {
+                        client.getMusicManager().stopPlaying();
+                        if (!wasGameMusicMuted) {
+                            wasGameMusicMuted = true;
+                            client.getSoundManager().stop((net.minecraft.resources.ResourceLocation) null, net.minecraft.sounds.SoundSource.MUSIC);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } else {
+                wasGameMusicMuted = false;
+                muteCheckCounter = 0;
             }
         });
 
@@ -164,6 +209,15 @@ public class YTMHudClient implements ClientModInitializer {
         if (!os.contains("win")) return;
 
         try {
+            // Stop any older ytm-bridge.exe holding port 25588 or locking the .exe file
+            ytmClient.sendShutdownSync();
+            try {
+                new ProcessBuilder("taskkill", "/F", "/IM", "ytm-bridge.exe")
+                        .start()
+                        .waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                Thread.sleep(120);
+            } catch (Exception ignored) {}
+
             Path configDir = FabricLoader.getInstance().getConfigDir();
             Path exePath = configDir.resolve("ytm-bridge.exe");
 
@@ -171,13 +225,21 @@ public class YTMHudClient implements ClientModInitializer {
                 if (in != null) Files.copy(in, exePath, StandardCopyOption.REPLACE_EXISTING);
             } catch (Exception ignored) {}
 
+            spawnBridgeProcessIfPresent();
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                if (bridgeProcess != null && bridgeProcess.isAlive()) bridgeProcess.destroyForcibly();
+            }));
+        } catch (Exception e) {}
+    }
+
+    private synchronized void spawnBridgeProcessIfPresent() {
+        try {
+            if (bridgeProcess != null && bridgeProcess.isAlive()) return;
+            Path exePath = FabricLoader.getInstance().getConfigDir().resolve("ytm-bridge.exe");
             if (Files.exists(exePath)) {
                 ProcessBuilder pb = new ProcessBuilder(exePath.toAbsolutePath().toString());
                 bridgeProcess = pb.start();
-                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                    if (bridgeProcess != null && bridgeProcess.isAlive()) bridgeProcess.destroyForcibly();
-                }));
             }
-        } catch (Exception e) {}
+        } catch (Exception ignored) {}
     }
 }

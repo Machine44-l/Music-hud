@@ -15,6 +15,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,10 +36,24 @@ public class LyricsManager {
         }
     }
 
-    private final HttpClient httpClient;
-    private volatile String currentSongKey = "";
-    private final List<LyricLine> currentLyrics = Collections.synchronizedList(new ArrayList<>());
+    private static final String[] EMPTY_PAIR = {"", ""};
     private static final Pattern LRC_PATTERN = Pattern.compile("\\[(\\d+):(\\d+(?:\\.\\d+)?)\\](.*)");
+    private static final Pattern CLEAN_TERM_PATTERN = Pattern.compile("\\(.*?\\)|\\[.*?\\]|(?i)\\bft\\.?\\b.*|(?i)\\bfeat\\.?\\b.*|(?i)\\bve\\b.*");
+
+    private final HttpClient httpClient;
+    private final ExecutorService fetchExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "YTMHud-Lyrics-Fetcher");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile String currentSongKey = "";
+    private volatile List<LyricLine> currentLyrics = Collections.emptyList();
+    private volatile int lyricsVersion = 0;
+
+    // Render-thread cache (no allocations on repeat frames)
+    private int cachedVersion = -1;
+    private int cachedActiveIdx = -2;
+    private String[] cachedPair = EMPTY_PAIR;
 
     public LyricsManager() {
         this.httpClient = HttpClient.newBuilder()
@@ -57,37 +73,74 @@ public class LyricsManager {
         }
 
         this.currentSongKey = songKey;
-        this.currentLyrics.clear();
+        this.currentLyrics = Collections.emptyList();
+        this.lyricsVersion++;
 
-        new Thread(() -> fetchLyrics(title, artist, songKey), "YTMHud-Lyrics-Fetcher").start();
+        fetchExecutor.submit(() -> fetchLyrics(title, artist, songKey));
     }
 
     public void clear() {
         this.currentSongKey = "";
-        this.currentLyrics.clear();
+        this.currentLyrics = Collections.emptyList();
+        this.lyricsVersion++;
     }
 
     public String getCurrentLyric(double progressSeconds) {
-        synchronized (currentLyrics) {
-            if (currentLyrics.isEmpty()) {
-                return "";
-            }
+        return getCurrentAndNextLyric(progressSeconds)[0];
+    }
 
-            String active = "";
-            for (LyricLine line : currentLyrics) {
-                if (line.timeSeconds <= progressSeconds + 0.3) {
-                    active = line.text;
-                } else {
-                    break;
-                }
-            }
-
-            if (active.isEmpty() && !currentLyrics.isEmpty() && progressSeconds < currentLyrics.get(0).timeSeconds) {
-                return "\u266A ... \u266A";
-            }
-
-            return active;
+    /**
+     * Lock-free, binary-searched, zero-allocation on steady frames.
+     */
+    public String[] getCurrentAndNextLyric(double progressSeconds) {
+        List<LyricLine> lyrics = this.currentLyrics;
+        if (lyrics.isEmpty()) {
+            return EMPTY_PAIR;
         }
+
+        int ver = this.lyricsVersion;
+        double target = progressSeconds + 0.3;
+        int n = lyrics.size();
+
+        // Fast-path check around last active index (O(1) on 99.9% of frames!)
+        int activeIdx;
+        if (ver == cachedVersion && cachedActiveIdx >= 0 && cachedActiveIdx < n
+                && lyrics.get(cachedActiveIdx).timeSeconds <= target
+                && (cachedActiveIdx + 1 >= n || lyrics.get(cachedActiveIdx + 1).timeSeconds > target)) {
+            return cachedPair;
+        }
+
+        // Binary search for last line with timeSeconds <= target
+        int lo = 0, hi = n - 1;
+        activeIdx = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            if (lyrics.get(mid).timeSeconds <= target) {
+                activeIdx = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        if (ver == cachedVersion && activeIdx == cachedActiveIdx) {
+            return cachedPair;
+        }
+
+        cachedVersion = ver;
+        cachedActiveIdx = activeIdx;
+        if (activeIdx < 0) {
+            if (progressSeconds < lyrics.get(0).timeSeconds) {
+                cachedPair = new String[]{"\u266A ... \u266A", lyrics.get(0).text};
+            } else {
+                cachedPair = EMPTY_PAIR;
+            }
+        } else {
+            String active = lyrics.get(activeIdx).text;
+            String next = (activeIdx + 1 < n) ? lyrics.get(activeIdx + 1).text : "";
+            cachedPair = new String[]{active, next};
+        }
+        return cachedPair;
     }
 
     private void fetchLyrics(String title, String artist, String expectedSongKey) {
@@ -196,11 +249,9 @@ public class LyricsManager {
         }
 
         Collections.sort(parsed);
-        synchronized (currentLyrics) {
-            if (expectedSongKey.equals(this.currentSongKey)) {
-                currentLyrics.clear();
-                currentLyrics.addAll(parsed);
-            }
+        if (expectedSongKey.equals(this.currentSongKey)) {
+            this.currentLyrics = Collections.unmodifiableList(parsed);
+            this.lyricsVersion++;
         }
     }
 
@@ -227,16 +278,14 @@ public class LyricsManager {
             currentTime += step;
         }
 
-        synchronized (currentLyrics) {
-            if (expectedSongKey.equals(this.currentSongKey)) {
-                currentLyrics.clear();
-                currentLyrics.addAll(parsed);
-            }
+        if (expectedSongKey.equals(this.currentSongKey)) {
+            this.currentLyrics = Collections.unmodifiableList(parsed);
+            this.lyricsVersion++;
         }
     }
 
     private static String cleanSearchTerm(String text) {
         if (text == null) return "";
-        return text.replaceAll("\\(.*?\\)|\\[.*?\\]|(?i)\\bft\\.?\\b.*|(?i)\\bfeat\\.?\\b.*|(?i)\\bve\\b.*", "").trim();
+        return CLEAN_TERM_PATTERN.matcher(text).replaceAll("").trim();
     }
 }

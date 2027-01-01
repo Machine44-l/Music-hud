@@ -1,0 +1,130 @@
+plugins {
+    id 'fabric-loom' version '1.17.20'
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    mavenCentral()
+    maven { name = "Fabric"; url = "https://maven.fabricmc.net/" }
+    maven { name = "Terraformers"; url = "https://maven.terraformersmc.com/releases/" }
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/main/java']
+        }
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.fabricmc:yarn:1.21.1+build.3:v2"
+
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    modImplementation "com.terraformersmc:modmenu:11.0.0-beta.1"
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+// Compile the shared Windows media bridge from the repository root (../../bridge/bridge.cs)
+def bridgeSource = file('../../bridge/bridge.cs').exists() ? file('../../bridge/bridge.cs') : file('bridge/bridge.cs')
+def bridgeOutDir = layout.buildDirectory.dir('generated/bridge')
+
+def findCsc = {
+    def windir = System.getenv('WINDIR') ?: 'C:\\Windows'
+    def candidates = [
+        "${windir}\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
+        "${windir}\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe"
+    ]
+    def found = candidates.find { new File(it).exists() }
+    if (found == null) {
+        throw new GradleException("csc.exe not found: ${candidates}")
+    }
+    return found
+}
+
+tasks.register('compileBridge', Exec) {
+    group = 'build'
+    description = 'Compiles shared bridge/bridge.cs into assets/ytmusic-hud/ytm-bridge.exe'
+    inputs.file(bridgeSource)
+    def outFile = bridgeOutDir.map { it.file('assets/ytmusic-hud/ytm-bridge.exe') }
+    outputs.file(outFile)
+    doFirst {
+        outFile.get().asFile.parentFile.mkdirs()
+        commandLine findCsc(),
+            '/nologo',
+            '/target:winexe',
+            '/platform:anycpu',
+            '/optimize+',
+            '/reference:Microsoft.CSharp.dll',
+            '/reference:System.Core.dll',
+            "/out:${outFile.get().asFile.absolutePath}",
+            bridgeSource.absolutePath
+    }
+}
+
+processResources {
+    dependsOn 'compileBridge'
+    from(bridgeOutDir)
+
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+def licenseFile = file('../../LICENSE').exists() ? file('../../LICENSE') : file('LICENSE')
+
+jar {
+    from(licenseFile) {
+        rename { "${it}_${project.archives_base_name}" }
+    }
+    exclude 'net/fabricmc/**'
+    exclude 'com/terraformersmc/**'
+}
+
+remapJar {
+    archiveFileName = "${project.archives_base_name}-1.21.x.jar"
+}
+
+tasks.register('releaseChecksum') {
+    group = 'build'
+    dependsOn 'remapJar'
+    def releaseJar = tasks.named('remapJar').flatMap { it.archiveFile }
+    def shaFile = layout.buildDirectory.file("libs/${project.archives_base_name}-1.21.x.jar.sha256")
+    inputs.file(releaseJar)
+    outputs.file(shaFile)
+    doLast {
+        def f = releaseJar.get().asFile
+        def digest = java.security.MessageDigest.getInstance('SHA-256').digest(f.bytes)
+        def hex = digest.collect { String.format('%02x', it) }.join()
+        shaFile.get().asFile.text = "${hex}  ${f.name}\n"
+        println "SHA-256 ${f.name}: ${hex}"
+    }
+}
+
+tasks.named('build') {
+    dependsOn 'releaseChecksum'
+}

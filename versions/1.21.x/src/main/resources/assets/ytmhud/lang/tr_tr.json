@@ -1,0 +1,9 @@
+{
+  "category.ytmhud.general": "YouTube Music HUD",
+  "key.ytmhud.play_pause": "Oynat / Duraklat",
+  "key.ytmhud.next_track": "Sonraki Şarkı",
+  "key.ytmhud.prev_track": "Önceki Şarkı",
+  "key.ytmhud.toggle_hud": "HUD'ı Göster / Gizle",
+  "text.ytmhud.no_music": "Müzik Çalmıyor",
+  "text.ytmhud.paused": "Duraklatıldı"
+}

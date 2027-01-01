@@ -44,6 +44,14 @@ public class RemapperTool {
                 }
                 return super.map(internalName);
             }
+
+            @Override
+            public String mapMethodName(String owner, String name, String descriptor) {
+                if (name.equals("render") && descriptor.equals("(Lnet/minecraft/client/gui/GuiGraphics;IIF)V")) {
+                    return "extractRenderState";
+                }
+                return super.mapMethodName(owner, name, descriptor);
+            }
         };
 
         try (JarFile jar = new JarFile(inputJar);

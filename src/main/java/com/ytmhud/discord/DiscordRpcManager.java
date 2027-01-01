@@ -1,5 +1,6 @@
 package com.ytmhud.discord;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.ytmhud.api.TrackData;
 import com.ytmhud.config.ModConfig;
@@ -10,27 +11,65 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class DiscordRpcManager {
     // Official Minecraft Discord Application ID
     private static final String CLIENT_ID = "450485984333660181";
+    private static final ExecutorService RPC_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "YTMHud-Discord-RPC");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final int CURRENT_PID = (int) ProcessHandle.current().pid();
+
     private static RandomAccessFile ipcPipe = null;
-    private static boolean connected = false;
-    private static String lastSentTitle = "";
-    private static boolean lastSentPaused = false;
+    private static volatile boolean connected = false;
+    private static volatile String lastSentTitle = "";
+    private static volatile boolean lastSentPaused = false;
+    private static volatile long lastSentStartSec = 0;
     private static long lastConnectAttempt = 0;
-    // Minecraft session start time – shows elapsed play time on Discord
-    private static final long GAME_START_TIME = System.currentTimeMillis() / 1000L;
 
     private static long lastPresenceUpdate = 0;
     private static final long PRESENCE_UPDATE_INTERVAL_MS = 3000; // Update Discord at most every 3 seconds
 
     public static void updatePresence(TrackData track) {
-        // Run Discord IPC fully off the game thread to avoid any blocking
+        ModConfig config = ModConfig.get();
+        if (!config.discordRpc) {
+            if (connected) {
+                RPC_EXECUTOR.submit(() -> {
+                    clearPresenceInternal();
+                    closePipe();
+                });
+            }
+            return;
+        }
+        if (track == null || !track.hasSong()) {
+            if (!lastSentTitle.isEmpty() && connected) {
+                RPC_EXECUTOR.submit(DiscordRpcManager::clearPresenceInternal);
+            }
+            return;
+        }
+
+        // Fast lock-free pre-check on caller thread: skip executor submission completely if nothing changed!
+        if (connected) {
+            String title = track.getTitle();
+            boolean isPaused = track.isPaused();
+            long durationSec = track.getDurationSeconds();
+            long progressSec = Math.max(0L, track.getProgressSeconds());
+            long calcStartSec = (System.currentTimeMillis() / 1000L) - progressSec;
+            boolean stateChanged = !title.equals(lastSentTitle) || isPaused != lastSentPaused;
+            boolean seeked = !isPaused && durationSec > 0 && Math.abs(calcStartSec - lastSentStartSec) > 4;
+            if (!stateChanged && !seeked) {
+                return;
+            }
+        } else if (System.currentTimeMillis() - lastConnectAttempt < 3000) {
+            return;
+        }
+
         final TrackData trackCopy = track;
-        Thread rpcThread = new Thread(() -> updatePresenceInternal(trackCopy), "YTMHud-Discord-RPC");
-        rpcThread.setDaemon(true);
-        rpcThread.start();
+        RPC_EXECUTOR.submit(() -> updatePresenceInternal(trackCopy));
     }
 
     private static synchronized void updatePresenceInternal(TrackData track) {
@@ -65,11 +104,22 @@ public class DiscordRpcManager {
 
         String title = track.getTitle();
         String artist = track.getAuthor();
+        String album = track.getAlbum();
         boolean isPaused = track.isPaused();
+        long durationSec = track.getDurationSeconds();
+        long progressSec = Math.max(0L, track.getProgressSeconds());
 
-        // Only update Discord if something actually changed, and throttle to max once per 3s
         long now = System.currentTimeMillis();
+        long nowSec = now / 1000L;
+        long calcStartSec = nowSec - progressSec;
+        long calcEndSec = calcStartSec + durationSec;
+
         boolean stateChanged = !title.equals(lastSentTitle) || isPaused != lastSentPaused;
+        boolean seeked = !isPaused && durationSec > 0 && Math.abs(calcStartSec - lastSentStartSec) > 4;
+
+        if (!stateChanged && !seeked) {
+            return;
+        }
         if (!stateChanged && (now - lastPresenceUpdate) < PRESENCE_UPDATE_INTERVAL_MS) {
             return;
         }
@@ -77,21 +127,40 @@ public class DiscordRpcManager {
 
         try {
             JsonObject activity = new JsonObject();
+            // Type 2 = "Listening to ..." with Spotify-style live timeline bar on Discord
+            activity.addProperty("type", 2);
             activity.addProperty("details", "\uD83C\uDFB5 " + truncate(title, 120));
-            activity.addProperty("state", "\uD83D\uDC64 " + truncate(artist, 120) + (isPaused ? " (Duraklatildi)" : ""));
 
-            // Show Minecraft session elapsed time (how long MC has been open)
-            JsonObject timestamps = new JsonObject();
-            timestamps.addProperty("start", GAME_START_TIME);
-            activity.add("timestamps", timestamps);
+            String subLine = artist;
+            if (album != null && !album.trim().isEmpty() && !album.trim().equalsIgnoreCase(title.trim())) {
+                subLine = artist + " \u2022 " + album.trim();
+            }
+            if (isPaused) {
+                subLine = subLine + " (\u23F8 Paused)";
+            }
+            activity.addProperty("state", "\uD83D\uDC64 " + truncate(subLine, 120));
+
+            if (!isPaused && durationSec > 0 && calcEndSec > nowSec) {
+                JsonObject timestamps = new JsonObject();
+                timestamps.addProperty("start", calcStartSec);
+                timestamps.addProperty("end", calcEndSec);
+                activity.add("timestamps", timestamps);
+            }
 
             JsonObject assets = new JsonObject();
             assets.addProperty("large_image", "grass");
-            assets.addProperty("large_text", "Minecraft");
+            assets.addProperty("large_text", (album != null && !album.trim().isEmpty()) ? truncate(album.trim(), 120) : "Music HUD");
             activity.add("assets", assets);
 
+            JsonArray buttons = new JsonArray();
+            JsonObject discordBtn = new JsonObject();
+            discordBtn.addProperty("label", "Discord Server");
+            discordBtn.addProperty("url", "https://discord.gg/bPHP9RwSWE");
+            buttons.add(discordBtn);
+            activity.add("buttons", buttons);
+
             JsonObject args = new JsonObject();
-            args.addProperty("pid", (int) ProcessHandle.current().pid());
+            args.addProperty("pid", CURRENT_PID);
             args.add("activity", activity);
 
             JsonObject frame = new JsonObject();
@@ -104,22 +173,22 @@ public class DiscordRpcManager {
 
             lastSentTitle = title;
             lastSentPaused = isPaused;
+            lastSentStartSec = calcStartSec;
         } catch (Exception e) {
             closePipe();
         }
     }
 
     public static void clearPresence() {
-        Thread t = new Thread(() -> clearPresenceInternal(), "YTMHud-Discord-Clear");
-        t.setDaemon(true);
-        t.start();
+        if (!connected && lastSentTitle.isEmpty()) return;
+        RPC_EXECUTOR.submit(DiscordRpcManager::clearPresenceInternal);
     }
 
     private static synchronized void clearPresenceInternal() {
         if (!connected || ipcPipe == null) return;
         try {
             JsonObject args = new JsonObject();
-            args.addProperty("pid", (int) ProcessHandle.current().pid());
+            args.addProperty("pid", CURRENT_PID);
 
             JsonObject frame = new JsonObject();
             frame.addProperty("cmd", "SET_ACTIVITY");
