@@ -29,33 +29,43 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build (compiles ytm-bridge.exe from bridge/bridge.cs, then the mod jar)
+      - name: Build Minecraft 26.2 - 26.4 (compiles bridge/bridge.cs + mod jar)
         shell: cmd
         run: gradlew.bat clean build --no-daemon --stacktrace
+
+      - name: Build Minecraft 1.21.0 - 1.21.11 (compiles bridge/bridge.cs + mod jar)
+        shell: cmd
+        run: gradlew.bat -p versions/1.21.x clean build --no-daemon --stacktrace
 
       - name: Show SHA-256 checksums
         shell: pwsh
         run: |
           Write-Host "ytm-bridge.exe (built from bridge/bridge.cs):"
           Get-FileHash build/generated/bridge/assets/ytmusic-hud/ytm-bridge.exe -Algorithm SHA256 | Format-List
-          Write-Host "Release jar:"
-          Get-ChildItem build/libs/*.jar | Get-FileHash -Algorithm SHA256 | Format-List
+          Write-Host "Release jar (Minecraft 26.2 - 26.4):"
+          Get-FileHash build/libs/Music-HUD-26.2-26.4.jar -Algorithm SHA256 | Format-List
+          Write-Host "Release jar (Minecraft 1.21.0 - 1.21.11):"
+          Get-FileHash versions/1.21.x/build/libs/Music-HUD-1.21.x.jar -Algorithm SHA256 | Format-List
 
-      - name: Upload build artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Music-HUD
           path: |
-            build/libs/Music-HUD-*.jar
-            build/libs/Music-HUD-*.jar.sha256
+            build/libs/Music-HUD-26.2-26.4.jar
+            build/libs/Music-HUD-26.2-26.4.jar.sha256
+            versions/1.21.x/build/libs/Music-HUD-1.21.x.jar
+            versions/1.21.x/build/libs/Music-HUD-1.21.x.jar.sha256
             build/generated/bridge/assets/ytmusic-hud/ytm-bridge.exe
 
-      # When a tag like v1.0.0 is pushed, publish the exact CI-built jar as a GitHub Release.
-      # This is the file that gets uploaded to Modrinth.
+      # When a tag like v1.1.0 is pushed, publish both exact CI-built jars as a GitHub Release.
+      # These are the exact files uploaded to Modrinth.
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/libs/Music-HUD-*.jar
-            build/libs/Music-HUD-*.jar.sha256
+            build/libs/Music-HUD-26.2-26.4.jar
+            build/libs/Music-HUD-26.2-26.4.jar.sha256
+            versions/1.21.x/build/libs/Music-HUD-1.21.x.jar
+            versions/1.21.x/build/libs/Music-HUD-1.21.x.jar.sha256
